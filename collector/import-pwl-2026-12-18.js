@@ -13,7 +13,8 @@ async function retry(fn){
   for(let i=0;;i++){
     try{return await fn()}catch(e){
       if(i>=3)throw e;
-      await sleep(2000*(i+1));
+      const wait=String(e.message??"").match(/Retry after (\d+)s/i);
+      await sleep(wait?(Number(wait[1])+3)*1000:2000*(i+1));
     }
   }
 }
@@ -73,16 +74,16 @@ async function main(){
     const id=r.id??r._id;
     if(!id)throw Error("Missing row id");
     const rainfall=desired.get(id);
-    if(Math.abs(Number(r.rainfall??0)-rainfall)>0.001||r.rainfall==null){
+    if(Math.abs(Number(r.rainfall??0)-rainfall)>0.001){
       await retry(()=>e.update(id,{rainfall}));
       updated++;
+      await sleep(1000);
     }
   }
   const check=await read(e);
   const sum=round(check.reduce((a,r)=>a+Number(r.rainfall??0),0));
   const missing=source.filter(p=>!nearest(check,stamp(p))).length;
-  console.log(JSON.stringify({created,covered:source.length-missing,totalStored:check.length,rainfallUpdates:updated,rainfall:mm(sum),expectedRainfall:previous,missing,latest:check.at(-1)?.timestamp}));
+  console.log(JSON.stringify({created,covered:source.length-missing,totalStored:check.length,rainfallUpdates:updated,rainfall:sum,expectedRainfall:previous,missing,latest:check.at(-1)?.timestamp}));
   if(missing||Math.abs(sum-previous)>0.01)throw Error("Verification failed");
 }
-function mm(x){return x}
 main().catch(e=>{console.error("Import failed:",e.message);process.exit(1)});

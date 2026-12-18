@@ -4,6 +4,7 @@ on:
     branches: [main]
     paths:
       - ".github/workflows/import-pwl-2026-12-18.yml"
+      - "collector/import-pwl-2026-12-18.js"
   workflow_dispatch:
 concurrency:
   group: luccameteo-weather-collector
