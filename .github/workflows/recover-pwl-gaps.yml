@@ -1,4 +1,4 @@
-name: Fill only missing five-minute PWL readings
+name: Fill gaps from August–December CSV only
 on:
   push:
     branches: [main]
@@ -37,17 +37,11 @@ jobs:
           const round=v=>Math.round(v*100)/100;
           function line(s){const o=[];let v='',q=false;for(let i=0;i<s.length;i++){const c=s[i];if(c==='"'){if(q&&s[i+1]==='"'){v+='"';i++;}else q=!q;}else if(c===','&&!q){o.push(v);v='';}else v+=c;}o.push(v);return o;}
           const source=new Map();
-          for(const path of ['../imports/proweatherlive/PWLVRLS8D_2026-02-05_2026-04-13.csv','../imports/proweatherlive/PWLO5021T_2026-04-15_2026-09-25.csv']){
-           const lines=fs.readFileSync(path,'utf8').replace(/^\uFEFF/,'').split(/\r?\n/);const h=line(lines[0]);
-           const cols=['Outdoor temperature','Outdoor humidity','Barometric Pressure (Relative)','Wind speed','Wind Direction','Wind gust','Rain rate','Daily rainfall','UV index'].map(c=>h.indexOf(c));
-           if(cols.some(i=>i<0))throw Error('missing source header');
-           for(const s of lines.slice(2)){if(!s.trim())continue;const a=line(s);const tz=a[0]?.trim().match(/(CEST|CET)$/)?.[1];const t=Date.parse(a[1]?.replace(' ','T')+(tz==='CEST'?'+02:00':tz==='CET'?'+01:00':'INVALID'));if(!Number.isFinite(t)||t%300000!==0)continue;const v=cols.map(i=>num(a[i]));source.set(t,v);}
-          }
           const rows=JSON.parse(gunzipSync(Buffer.from(fs.readFileSync('../imports/history/pwl-outdoor-aug-dec-2026.json.gz.b64','utf8').trim(),'base64')).toString());
           if(rows.length!==39850)throw Error('new CSV incomplete');
           for(const [t,...v] of rows){const key=t*1000;if(!Number.isFinite(key)||key%300000!==0||v.length!==9)throw Error('bad new source row');if(v[0]!==null||!source.has(key)||source.get(key)[0]===null)source.set(key,v);}
           const srcMin=Math.min(...source.keys()),srcMax=Math.max(...source.keys());
-          if(srcMin>Date.parse('2026-02-05T23:59:59Z')||srcMax!==Date.parse('2026-12-19T04:00:00Z'))throw Error('source bounds mismatch');
+          if(srcMin!==Date.parse('2026-07-31T22:00:00Z')||srcMax!==Date.parse('2026-12-19T04:00:00Z'))throw Error('source bounds mismatch');
           const found=[],ids=new Set();
           for(let date=new Date(Date.UTC(new Date(srcMin).getUTCFullYear(),new Date(srcMin).getUTCMonth(),1));date.getTime()<=srcMax;date.setUTCMonth(date.getUTCMonth()+1)){
            const end=new Date(date);end.setUTCMonth(end.getUTCMonth()+1);let n=0;
