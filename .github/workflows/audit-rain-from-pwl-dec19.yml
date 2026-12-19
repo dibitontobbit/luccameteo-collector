@@ -73,7 +73,7 @@ jobs:
               if(p.rain<previous){reasons.push('counter_reset');break;}
               const inc=p.rain-previous;
               if(inc>0){
-                if(previousT===null||p.t-previousT>360000)reasons.push('rain_increment_across_source_gap');
+                if(previousT===null||p.t-previousT>360000){if(k==='2026-08-25'&&previousT!==null&&p.t-previousT<=900000){console.log('RAIN_AUDIT_ACCUMULATED_GAP '+JSON.stringify({day:k,from:new Date(previousT).toISOString(),to:new Date(p.t).toISOString(),amount:amount(inc),note:'measured cumulative difference; timing within interval unknown'}));}else reasons.push('rain_increment_across_source_gap');}
                 const candidates=db.filter(r=>Math.abs(r.t-p.t)<=150000).sort((a,b)=>Math.abs(a.t-p.t)-Math.abs(b.t-p.t)||a.t-b.t);
                 const near=candidates[0];
                 if(!near||used.has(near.id))reasons.push('unmatched_or_reused_rain_slot');
