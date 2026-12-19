@@ -1,0 +1,59 @@
+name: Audit provenance of archived wind readings
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/audit-wind-provenance.yml"]
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Inventory only
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import {createClient} from '@base44/sdk';
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading;
+          const start=new Date('2024-01-01T00:00:00Z'), end=new Date('2027-01-01T00:00:00Z');
+          const cut=Date.parse('2026-12-19T04:15:00Z');
+          const cohorts={};
+          let sampled=false;
+          for(let d=new Date(start);d<end;d.setUTCMonth(d.getUTCMonth()+1)){
+           const n=new Date(d);n.setUTCMonth(n.getUTCMonth()+1);
+           if(d.getTime()>cut)break;
+           const rows=[],ids=new Set();
+           for(let skip=0;;){const page=await e.filter({timestamp:{$gte:d.toISOString(),$lt:n.toISOString()}},"timestamp",500,skip);
+           for(const r of page){if(ids.has(r.id))throw Error('pagination duplicate '+d.toISOString());ids.add(r.id);rows.push(r);}
+           if(page.length<500)break;skip+=page.length;if(skip>40000)throw Error('limit');}
+           if(!rows.length)continue;
+           if(!sampled){console.log('AUDIT_FIELDS '+JSON.stringify(Object.keys(rows[0])));sampled=true;}
+           let recent=0;
+           for(const r of rows){const t=Date.parse(r.timestamp),c=Date.parse(r.created_date??r.created_at),created=Number.isFinite(c)?new Date(c).toISOString().slice(0,10):'unknown';
+           const key=d.toISOString().slice(0,7)+'|'+created;
+           const g=cohorts[key]??={n:0,nonBoundary:0,positive:0,positiveNonBoundary:0,nearCreated:0,postCut:0,first:null,last:null};
+           g.n++;if(t%300000!==0)g.nonBoundary++;
+           const positive=Number(r.wind_speed)>0||Number(r.wind_gust)>0;
+           if(positive){g.positive++;if(t%300000!==0)g.positiveNonBoundary++;}
+           if(Number.isFinite(c)&&Math.abs(c-t)<36*3600000)g.nearCreated++;
+           if(t>=cut)g.postCut++;
+           g.first??=r.timestamp;g.last=r.timestamp;
+           }
+           const cg=Object.entries(cohorts).filter(([k])=>k.startsWith(d.toISOString().slice(0,7)+'|'));
+           const merged={};for(const [k,g] of cg){const create=k.split('|')[1];const key=(create.slice(0,7)===d.toISOString().slice(0,7)&&g.nearCreated===g.n)?'live':create;const m=merged[key]??={n:0,nonBoundary:0,positive:0,positiveNonBoundary:0,nearCreated:0,postCut:0};for(const x of Object.keys(m))m[x]+=g[x];}
+           console.log('AUDIT_MONTH '+JSON.stringify({month:d.toISOString().slice(0,7),n:rows.length,groups:merged}));
+          }
+          
+          JS
