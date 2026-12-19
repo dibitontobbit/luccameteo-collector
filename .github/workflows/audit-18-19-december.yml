@@ -1,0 +1,57 @@
+name: Audit weather archive 18-19 December
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/audit-18-19-december.yml"]
+  workflow_dispatch:
+concurrency:
+  group: luccameteo-weather-collector
+  cancel-in-progress: false
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Audit archive (read only)
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import {createClient} from '@base44/sdk';
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading;
+          for(const [date,start,end] of [['2026-12-18','2026-12-17T23:00:00Z','2026-12-18T23:00:00Z'],['2026-12-19','2026-12-18T23:00:00Z','2026-12-19T23:00:00Z']]){
+            const rows=[];
+            for(let skip=0;;){
+              const p=await e.filter({timestamp:{$gte:start,$lt:end}},'timestamp',500,skip);
+              rows.push(...p);
+              if(p.length<500)break;
+              skip+=p.length;
+              if(skip>15000)throw Error('Safety pagination cap reached');
+            }
+            const byId=new Map(rows.map(r=>[r.id??r._id,r]));
+            if(byId.size!==rows.length)throw Error('Pagination unstable');
+            const groups=new Map();
+            for(const r of rows){
+              const t=new Date(r.timestamp).toISOString();
+              if(!groups.has(t))groups.set(t,[]);
+              groups.get(t).push(r);
+            }
+            const times=[...groups.keys()].sort();
+            const gaps=times.slice(1).map((t,i)=>(Date.parse(t)-Date.parse(times[i]))/60000);
+            const rain=rows.reduce((s,r)=>s+Number(r.rainfall??0),0);
+            const dupRain=[...groups.values()].reduce((s,g)=>s+g.reduce((a,r)=>a+Number(r.rainfall??0),0)-Math.max(...g.map(r=>Number(r.rainfall??0))),0);
+            console.log('ARCHIVE AUDIT',JSON.stringify({date,rows:rows.length,uniqueTimestamps:groups.size,duplicates:rows.length-groups.size,duplicateGroups:[...groups.values()].filter(g=>g.length>1).length,maxCopies:Math.max(...[...groups.values()].map(g=>g.length)),rainfall:Math.round(rain*100)/100,duplicateRainfall:Math.round(dupRain*100)/100,latest:times.at(-1),earliest:times[0],maxGapMin:Math.round(Math.max(0,...gaps)*100)/100,gapsOver10:gaps.filter(g=>g>10).length}));
+          }
+          JS
