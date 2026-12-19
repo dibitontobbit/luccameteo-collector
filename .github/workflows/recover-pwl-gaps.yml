@@ -1,0 +1,237 @@
+name: Fill only missing five-minute PWL readings
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/recover-pwl-gaps.yml"]
+jobs:
+  scan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Match station slots, never overwrite existing records
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {gunzipSync} from 'node:zlib';
+          import {createClient} from '@base44/sdk';
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const entity=app.entities.WeatherReading;
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=9||!(status===429||status>=500&&status<600))throw err;console.log('GAP_WAIT '+status);await sleep(status===429?65000:3000*(i+1));}}}
+          const num=v=>v!==null&&v!==undefined&&v!==''&&v!=='---'&&Number.isFinite(Number(v))?Number(v):null;
+          const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+          const daykey=t=>fmt.format(new Date(t));
+          const round=v=>Math.round(v*100)/100;
+          function line(s){const o=[];let v='',q=false;for(let i=0;i<s.length;i++){const c=s[i];if(c==='"'){if(q&&s[i+1]==='"'){v+='"';i++;}else q=!q;}else if(c===','&&!q){o.push(v);v='';}else v+=c;}o.push(v);return o;}
+          const source=new Map();
+          for(const path of ['../imports/proweatherlive/PWLVRLS8D_2026-02-05_2026-04-13.csv','../imports/proweatherlive/PWLO5021T_2026-04-15_2026-09-25.csv']){
+           const lines=fs.readFileSync(path,'utf8').replace(/^\uFEFF/,'').split(/\r?\n/);const h=line(lines[0]);
+           const cols=['Outdoor temperature','Outdoor humidity','Barometric Pressure (Relative)','Wind speed','Wind Direction','Wind gust','Rain rate','Daily rainfall','UV index'].map(c=>h.indexOf(c));
+           if(cols.some(i=>i<0))throw Error('missing source header');
+           for(const s of lines.slice(2)){if(!s.trim())continue;const a=line(s);const tz=a[0]?.trim().match(/(CEST|CET)$/)?.[1];const t=Date.parse(a[1]?.replace(' ','T')+(tz==='CEST'?'+02:00':tz==='CET'?'+01:00':'INVALID'));if(!Number.isFinite(t)||t%300000!==0)continue;const v=cols.map(i=>num(a[i]));source.set(t,v);}
+          }
+          const rows=JSON.parse(gunzipSync(Buffer.from(fs.readFileSync('../imports/history/pwl-outdoor-aug-dec-2026.json.gz.b64','utf8').trim(),'base64')).toString());
+          if(rows.length!==39850)throw Error('new CSV incomplete');
+          for(const [t,...v] of rows){const key=t*1000;if(!Number.isFinite(key)||key%300000!==0||v.length!==9)throw Error('bad new source row');if(v[0]!==null||!source.has(key)||source.get(key)[0]===null)source.set(key,v);}
+          const srcMin=Math.min(...source.keys()),srcMax=Math.max(...source.keys());
+          if(srcMin>Date.parse('2026-02-05T23:59:59Z')||srcMax!==Date.parse('2026-12-19T04:00:00Z'))throw Error('source bounds mismatch');
+          const found=[],ids=new Set();
+          for(let date=new Date(Date.UTC(new Date(srcMin).getUTCFullYear(),new Date(srcMin).getUTCMonth(),1));date.getTime()<=srcMax;date.setUTCMonth(date.getUTCMonth()+1)){
+           const end=new Date(date);end.setUTCMonth(end.getUTCMonth()+1);let n=0;
+           for(let skip=0;;){const page=await retry(()=>entity.filter({timestamp:{$gte:new Date(Math.max(date.getTime(),srcMin-600000)).toISOString(),$lt:new Date(Math.min(end.getTime(),srcMax+600001)).toISOString()}},"timestamp",500,skip));
+           for(const r of page){if(!r.id||ids.has(r.id))throw Error('unstable pagination');ids.add(r.id);const t=Date.parse(r.timestamp);if(Number.isFinite(t))found.push({t,p:num(r.pressure),rain:num(r.rainfall),temp:num(r.temperature)});n++;}
+           if(page.length<500)break;skip+=page.length;if(skip>40000)throw Error('pagination exceeded');await sleep(250);}
+           console.log('GAP_READ '+date.toISOString().slice(0,7)+' '+n);
+          }
+          found.sort((a,b)=>a.t-b.t);
+          function index(t){let l=0,h=found.length;while(l<h){const mid=(l+h)>>1;if(found[mid].t<t)l=mid+1;else h=mid;}return l;}
+          function gap(t){const i=index(t),a=found[i-1]?.t??-Infinity,b=found[i]?.t??Infinity;return Math.min(t-a,b-t)>150000&&b-a>=480000;}
+          const daily={};
+          function dailyOf(t){const key=daykey(t);return daily[key]??={sourceMax:null,existing:0,plannedRain:0,offsets:[],candidates:[]};}
+          for(const r of found){const d=dailyOf(r.t);if(r.rain!==null)d.existing+=Math.max(0,r.rain);const v=source.get(Math.round(r.t/300000)*300000);if(v&&v[2]!==null&&r.p!==null){const delta=r.p-v[2];if(Math.abs(delta)<=3||Math.abs(delta-10)<=3)d.offsets.push(delta);}}
+          for(const [t,v] of source){if(v[0]!==null&&v[7]!==null){const d=dailyOf(t);d.sourceMax=d.sourceMax===null?v[7]:Math.max(d.sourceMax,v[7]);}}
+          const monthStats={};
+          const dirs=['N','NE','E','SE','S','SW','W','NW'];
+          for(let t=srcMin;t<=srcMax;t+=300000){
+           const key=daykey(t),month=key.slice(0,7),s=monthStats[month]??={slots:0,siteCovered:0,bothMissing:0,candidates:0,sourceInvalid:0};
+           s.slots++;const v=source.get(t),valid=v&&v[0]!==null;
+           if(!valid)s.sourceInvalid++;
+           if(!gap(t)){s.siteCovered++;continue;}
+           if(!valid){s.bothMissing++;continue;}
+           const [temp,humidity,pressure,speed,dir,gust,rate,dailyRain,uv]=v;
+           const d=dailyOf(t),prev=source.get(t-300000);let increment=0;
+           const midnight=daykey(t-300000)!==key;
+           if(dailyRain!==null){
+           if(midnight)increment=Math.max(0,dailyRain);
+           else if(prev&&prev[0]!==null&&prev[7]!==null)increment=Math.max(0,dailyRain-prev[7]);
+           }
+           const offsets=d.offsets.slice().sort((a,b)=>a-b);
+           const offset=offsets.length>=3?(offsets[Math.floor(offsets.length/2)]>=5?10:0):(t>=Date.parse('2026-09-01T00:00:00Z')?10:0);
+           const payload={timestamp:new Date(t).toISOString(),temperature:temp,temperature_high:temp,temperature_low:temp,humidity,pressure:pressure===null?null:pressure+offset,wind_speed:speed,wind_direction:dir===null?null:dirs[((Math.round(dir/45)%8)+8)%8],wind_gust:gust,rain_rate:rate,rainfall:0,uv_index:uv,solar_radiation:null};
+           d.candidates.push({payload,increment:round(increment),day:key});s.candidates++;
+          }
+          const plan=[];
+          for(const [day,d] of Object.entries(daily).sort()){
+           let room=d.sourceMax===null?0:Math.max(0,round(d.sourceMax-d.existing));
+           for(const c of d.candidates){
+            const rain=round(Math.min(c.increment,room));c.payload.rainfall=rain;room=round(Math.max(0,room-rain));d.plannedRain+=rain;plan.push(c);
+           }
+          }
+          for(const [month,s] of Object.entries(monthStats))console.log('GAP_MONTH '+JSON.stringify({month,...s}));
+          const cutoff=Date.now()-25*3600000;
+          const historic=plan.filter(c=>Date.parse(c.payload.timestamp)<cutoff);
+          const recent=plan.filter(c=>Date.parse(c.payload.timestamp)>=cutoff);
+          fs.writeFileSync('/tmp/gap-plan.json',JSON.stringify({historic,recent,monthStats,sourceMin:new Date(srcMin).toISOString(),sourceMax:new Date(srcMax).toISOString()}));
+          console.log('GAP_TOTAL '+JSON.stringify({siteRows:found.length,sourceRows:source.size,historic:historic.length,recent:recent.length,unfillable:Object.values(monthStats).reduce((a,b)=>a+b.bothMissing,0),rain:round(plan.reduce((s,c)=>s+c.payload.rainfall,0))}));
+          
+          JS
+      - name: Preserve recovery plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: pwl-gap-plan
+          path: /tmp/gap-plan.json
+          if-no-files-found: error
+          retention-days: 30
+
+  apply-historic:
+    needs: scan
+    concurrency:
+      group: luccameteo-historic-wind-calibration
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pwl-gap-plan
+          path: /tmp
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Recheck and fill gaps from valid CSV only
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+          GAP_GROUP: historic
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {createClient} from '@base44/sdk';
+          const plan=JSON.parse(fs.readFileSync('/tmp/gap-plan.json','utf8'));
+          const app=createClient({appId:process.env.BASE44_APP_ID});await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=7||!(status===429||status>=500&&status<600))throw err;await sleep(status===429?65000:3000*(i+1));}}}
+          const t=r=>Date.parse(r.timestamp);
+          const mode=process.env.GAP_GROUP;
+          const list=mode==='recent'?plan.recent:plan.historic;
+          if(mode==='recent'&&list.length>50)throw Error('Too many recent gaps for safe short live-collector lock; require separate bulk review');
+          const byDay=new Map();for(const c of list){const k=c.payload.timestamp.slice(0,10);if(!byDay.has(k))byDay.set(k,[]);byDay.get(k).push(c);}
+          const stats={planned:list.length,created:0,already:0,failed:0,rainAdded:0};
+          async function read(start,end){const rows=[],ids=new Set();for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:new Date(start).toISOString(),$lt:new Date(end).toISOString()}},"timestamp",500,skip));for(const r of page){if(ids.has(r.id))throw Error('unstable pagination');ids.add(r.id);rows.push(r);}if(page.length<500)return rows;skip+=page.length;}}
+          function gap(rows,ts){let before=-Infinity,after=Infinity;for(const r of rows){const x=t(r);if(x<=ts)before=Math.max(before,x);if(x>=ts)after=Math.min(after,x);}return Math.min(ts-before,after-ts)>150000&&after-before>=480000;}
+          for(const [day,cs] of byDay){
+           const start=Date.parse(day+'T00:00:00Z'),end=start+86400000;
+           let rows=await read(start-600000,end+600000);
+           const original=rows.map(t);
+           for(const c of cs){
+            const ts=t(c.payload);
+            // Recheck the live database; do not make a duplicate if collector recovered it.
+            if(!gap(rows,ts)){stats.already++;continue;}
+            // Once a gap has been confirmed, include each actual five-minute source
+            // slot unless another reading now occupies it. Recheck on ambiguous failures.
+            const payload={...c.payload};
+            let saved=false;
+            for(let i=0;i<4;i++){try{const r=await e.create(payload);rows.push({...payload,...r});stats.created++;stats.rainAdded+=payload.rainfall??0;saved=true;break;}catch(err){await sleep(i===0?2000:65000);const check=await read(ts-150000,ts+150001);if(check.length){rows.push(...check);stats.already++;saved=true;break;}}}
+            if(!saved)stats.failed++;
+            await sleep(mode==='recent'?200:1100);
+           }
+           console.log('GAP_APPLY_DAY '+JSON.stringify({mode,day,...stats}));
+          }
+          console.log('GAP_APPLY_TOTAL '+JSON.stringify({mode,...stats}));
+          if(stats.failed)process.exitCode=2;
+          
+          JS
+
+  apply-recent:
+    needs: scan
+    concurrency:
+      group: luccameteo-weather-collector
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          name: pwl-gap-plan
+          path: /tmp
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Recheck and fill gaps from valid CSV only
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+          GAP_GROUP: recent
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {createClient} from '@base44/sdk';
+          const plan=JSON.parse(fs.readFileSync('/tmp/gap-plan.json','utf8'));
+          const app=createClient({appId:process.env.BASE44_APP_ID});await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=7||!(status===429||status>=500&&status<600))throw err;await sleep(status===429?65000:3000*(i+1));}}}
+          const t=r=>Date.parse(r.timestamp);
+          const mode=process.env.GAP_GROUP;
+          const list=mode==='recent'?plan.recent:plan.historic;
+          if(mode==='recent'&&list.length>50)throw Error('Too many recent gaps for safe short live-collector lock; require separate bulk review');
+          const byDay=new Map();for(const c of list){const k=c.payload.timestamp.slice(0,10);if(!byDay.has(k))byDay.set(k,[]);byDay.get(k).push(c);}
+          const stats={planned:list.length,created:0,already:0,failed:0,rainAdded:0};
+          async function read(start,end){const rows=[],ids=new Set();for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:new Date(start).toISOString(),$lt:new Date(end).toISOString()}},"timestamp",500,skip));for(const r of page){if(ids.has(r.id))throw Error('unstable pagination');ids.add(r.id);rows.push(r);}if(page.length<500)return rows;skip+=page.length;}}
+          function gap(rows,ts){let before=-Infinity,after=Infinity;for(const r of rows){const x=t(r);if(x<=ts)before=Math.max(before,x);if(x>=ts)after=Math.min(after,x);}return Math.min(ts-before,after-ts)>150000&&after-before>=480000;}
+          for(const [day,cs] of byDay){
+           const start=Date.parse(day+'T00:00:00Z'),end=start+86400000;
+           let rows=await read(start-600000,end+600000);
+           const original=rows.map(t);
+           for(const c of cs){
+            const ts=t(c.payload);
+            // Recheck the live database; do not make a duplicate if collector recovered it.
+            if(!gap(rows,ts)){stats.already++;continue;}
+            // Once a gap has been confirmed, include each actual five-minute source
+            // slot unless another reading now occupies it. Recheck on ambiguous failures.
+            const payload={...c.payload};
+            let saved=false;
+            for(let i=0;i<4;i++){try{const r=await e.create(payload);rows.push({...payload,...r});stats.created++;stats.rainAdded+=payload.rainfall??0;saved=true;break;}catch(err){await sleep(i===0?2000:65000);const check=await read(ts-150000,ts+150001);if(check.length){rows.push(...check);stats.already++;saved=true;break;}}}
+            if(!saved)stats.failed++;
+            await sleep(mode==='recent'?200:1100);
+           }
+           console.log('GAP_APPLY_DAY '+JSON.stringify({mode,day,...stats}));
+          }
+          console.log('GAP_APPLY_TOTAL '+JSON.stringify({mode,...stats}));
+          if(stats.failed)process.exitCode=2;
+          
+          JS
