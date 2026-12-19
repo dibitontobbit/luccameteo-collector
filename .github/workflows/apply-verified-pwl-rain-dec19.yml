@@ -1,0 +1,90 @@
+name: Apply verified PWL rainfall corrections only
+on:
+  workflow_run:
+    workflows: ["Audit rainfall versus original PWL CSV (read only)"]
+    types: [completed]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  apply:
+    if: github.event.workflow_run.id == 50465560577 && github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50465560577
+          name: pwl-rain-audit-encrypted
+          path: /tmp/rain-audit
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Preflight all original rain values and apply only validated rainfall field
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {scryptSync,createDecipheriv} from 'node:crypto';
+          import {createClient} from '@base44/sdk';
+          const ciphertext=fs.readFileSync('/tmp/rain-audit/pwl-rain-audit.enc');
+          const salt=ciphertext.subarray(0,16),iv=ciphertext.subarray(16,28),tag=ciphertext.subarray(28,44);
+          const dec=createDecipheriv('aes-256-gcm',scryptSync(process.env.COLLECTOR_PASSWORD,salt,32),iv);dec.setAuthTag(tag);
+          const plan=JSON.parse(Buffer.concat([dec.update(ciphertext.subarray(44)),dec.final()]));
+          if(plan.version!==1||plan.sourceRows!==39850||!Array.isArray(plan.changes)||!Array.isArray(plan.summary))throw Error('wrong backup');
+          const allowed=new Set(['2026-08-25','2026-09-17','2026-11-09','2026-11-14','2026-12-17']);
+          const valid=x=>x!==null&&x!==undefined&&x!==''&&Number.isFinite(+x);
+          const cents=x=>Math.round(Number(x)*100), value=x=>valid(x)?cents(x):0;
+          const same=(a,b)=>a==null&&b==null||valid(a)&&valid(b)&&Math.abs(Number(a)-Number(b))<0.00001;
+          const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+          const day=t=>fmt.format(new Date(t));
+          const selected=plan.summary.filter(x=>x.eligible);
+          if(selected.some(x=>!allowed.has(x.day)||x.csv===null||x.reasons.length||x.planned<=0)||new Set(selected.map(x=>x.day)).size!==selected.length)throw Error('unexpected eligible day');
+          if(plan.changes.length>700||new Set(plan.changes.map(x=>x.id)).size!==plan.changes.length||plan.changes.some(x=>!allowed.has(x.day)||!selected.some(s=>s.day===x.day)||!x.id||day(x.timestamp)!==x.day||!valid(x.next)||x.next<0||x.next>15))throw Error('unsafe plan');
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=9||!(status===429||status>=500&&status<600))throw err;await sleep(status===429?65000:3000*(i+1));}}}
+          const app=createClient({appId:process.env.BASE44_APP_ID});await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading;
+          async function readDay(k){
+           const t=Date.parse(k+'T00:00:00Z'),rows=[],ids=new Set();
+           const start=new Date(t-3*3600000).toISOString(),end=new Date(t+25*3600000).toISOString();
+           for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:start,$lt:end}},"timestamp",500,skip));for(const r of page){if(!r.id||ids.has(r.id))throw Error('unstable rows');ids.add(r.id);if(day(r.timestamp)===k)rows.push(r);}if(page.length<500)break;skip+=page.length;}
+           return rows;
+          }
+          const checks=[];
+          for(const s of selected){
+           const rows=await readDay(s.day),byId=new Map(rows.map(r=>[r.id,r]));
+           const changes=plan.changes.filter(x=>x.day===s.day);
+           if(changes.length!==s.planned||rows.length!==s.dbRows)throw Error('day changed '+s.day);
+           const byChange=new Map(changes.map(x=>[x.id,x]));
+           for(const x of changes){const r=byId.get(x.id);if(!r||Date.parse(r.timestamp)!==Date.parse(x.timestamp)||!same(r.rainfall,x.old))throw Error('backup conflict '+s.day);}
+           const before=rows.reduce((s,r)=>s+value(r.rainfall),0);
+           const projected=rows.reduce((s,r)=>s+(byChange.has(r.id)?value(byChange.get(r.id).next):value(r.rainfall)),0);
+           if(before!==cents(s.db)||projected!==cents(s.csv))throw Error('totals changed or plan mismatch '+s.day);
+           checks.push({s,changes});
+           console.log('RAIN_PREFLIGHT '+JSON.stringify({day:s.day,before:before/100,expected:projected/100,changes:changes.length}));
+          }
+          let written=0;
+          console.log('RAIN_APPLY_BEGIN '+JSON.stringify({planned:plan.changes.length,days:selected.length,backupVerified:true}));
+          for(const {s,changes} of checks){
+           for(let off=0;off<changes.length;off+=500){
+            const batch=changes.slice(off,off+500);
+            for(const x of batch){await retry(()=>e.update(x.id,{rainfall:x.next}));written++;if(written%25===0)console.log('RAIN_APPLY_PROGRESS '+JSON.stringify({written,planned:plan.changes.length}));await sleep(1000);}
+            console.log('RAIN_APPLY_BATCH '+JSON.stringify({day:s.day,written,batch:batch.length}));
+           }
+           const after=await readDay(s.day), byId=new Map(after.map(r=>[r.id,r]));
+           const actual=after.reduce((v,r)=>v+value(r.rainfall),0), mismatch=changes.filter(x=>!byId.has(x.id)||!same(byId.get(x.id).rainfall,x.next)).length;
+           console.log('RAIN_VERIFY_DAY '+JSON.stringify({day:s.day,old:s.db,csv:s.csv,actual:actual/100,rows:after.length,mismatch,written}));
+           if(actual!==cents(s.csv)||mismatch||after.length!==s.dbRows)throw Error('post-write verification failed '+s.day);
+          }
+          console.log('RAIN_APPLY_TOTAL '+JSON.stringify({written,expected:plan.changes.length,days:selected.length,skipped:plan.summary.filter(x=>x.difference!==null&&Math.abs(x.difference)>.05&&!x.eligible).map(x=>({day:x.day,reasons:x.reasons})),otherFieldsWritten:0}));
+          JS
