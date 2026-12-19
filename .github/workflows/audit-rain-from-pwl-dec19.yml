@@ -1,0 +1,111 @@
+name: Audit rainfall versus original PWL CSV (read only)
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/audit-rain-from-pwl-dec19.yml'
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Compare daily and interval rainfall without database writes
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {gunzipSync} from 'node:zlib';
+          import {randomBytes,scryptSync,createCipheriv,createDecipheriv} from 'node:crypto';
+          import {createClient} from '@base44/sdk';
+          const src=JSON.parse(gunzipSync(Buffer.from(fs.readFileSync('../imports/history/pwl-outdoor-aug-dec-2026.json.gz.b64','utf8').trim(),'base64')).toString());
+          if(src.length!==39850)throw Error('wrong source length');
+          const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+          const hm=new Intl.DateTimeFormat('en-GB',{timeZone:'Europe/Rome',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+          const day=t=>fmt.format(new Date(t)), clock=t=>hm.format(new Date(t));
+          const valid=x=>x!==null&&x!==undefined&&x!==''&&Number.isFinite(+x);
+          const cents=x=>Math.round(Number(x)*100), amount=x=>x/100;
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=9||!(status===429||status>=500&&status<600))throw err;await sleep(status===429?65000:3000*(i+1));}}}
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading, rows=[],ids=new Set();
+          for(let d=new Date('2026-07-31T22:00:00Z');d.getTime()<Date.parse('2026-12-18T23:00:00Z');){
+            const n=new Date(Date.UTC(d.getUTCFullYear(),d.getUTCMonth()+1,1)); if(n<=d)throw Error('bad date');
+            const end=new Date(Math.min(n.getTime(),Date.parse('2026-12-18T23:00:00Z')));
+            for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:d.toISOString(),$lt:end.toISOString()}},"timestamp",500,skip));for(const r of page){if(!r.id||ids.has(r.id))throw Error('unstable pagination');ids.add(r.id);r.t=Date.parse(r.timestamp);if(!Number.isFinite(r.t))throw Error('invalid timestamp');rows.push(r);}if(page.length<500)break;skip+=page.length;await sleep(250);}
+            d=end;
+          }
+          const by=new Map(), source=new Map(), allMonths={}, changes=[], summary=[];
+          for(const r of rows){const k=day(r.t);if(!by.has(k))by.set(k,[]);by.get(k).push(r);}
+          for(const [epoch,temp,,,speed,dir,gust,rate,rain] of src){
+            const t=epoch*1000,k=day(t);
+            if(k<'2026-08-01'||k>='2026-12-19')continue;
+            if(!source.has(k))source.set(k,[]);
+            if(valid(temp)&&valid(rain)&&Number(rain)>=0)source.get(k).push({t,rain:cents(rain),rate});
+          }
+          for(const [k,s] of [...source].sort((a,b)=>a[0].localeCompare(b[0]))){
+            s.sort((a,b)=>a.t-b.t);
+            const db=(by.get(k)??[]).sort((a,b)=>a.t-b.t);
+            const before=db.reduce((v,r)=>v+(valid(r.rainfall)?cents(r.rainfall):0),0);
+            const target=s.length?Math.max(...s.map(p=>p.rain)):null;
+            const bounds=s.length>0&&clock(s[0].t)<='00:05'&&clock(s.at(-1).t)>='23:50';
+            const reasons=[];let previous=0,previousT=null;
+            const desired=new Map(db.map(r=>[r.id,0]));
+            const used=new Set();
+            if(!bounds)reasons.push('incomplete_day_endpoints');
+            if(s[0]?.rain>0)reasons.push('nonzero_first_sample');
+            if(!db.length)reasons.push('no_existing_readings');
+            if(db.some(r=>valid(r.rainfall)&&Number(r.rainfall)<0))reasons.push('negative_db_rain');
+            for(const p of s){
+              if(p.rain<previous){reasons.push('counter_reset');break;}
+              const inc=p.rain-previous;
+              if(inc>0){
+                if(previousT===null||p.t-previousT>360000)reasons.push('rain_increment_across_source_gap');
+                const candidates=db.filter(r=>Math.abs(r.t-p.t)<=150000).sort((a,b)=>Math.abs(a.t-p.t)-Math.abs(b.t-p.t)||a.t-b.t);
+                const near=candidates[0];
+                if(!near||used.has(near.id))reasons.push('unmatched_or_reused_rain_slot');
+                else {used.add(near.id);desired.set(near.id,inc);}
+              }
+              previous=p.rain;previousT=p.t;
+            }
+            if(target===null)reasons.push('no_valid_csv');
+            if(target!==null&&[...desired.values()].reduce((a,b)=>a+b,0)!==target)reasons.push('target_not_reconstructed');
+            const discrepant=target!==null&&Math.abs(before-target)>5;
+            const eligible=discrepant&&!reasons.length;
+            const plan=eligible?db.filter(r=>(valid(r.rainfall)?cents(r.rainfall):0)!==desired.get(r.id)).map(r=>({id:r.id,timestamp:r.timestamp,old:r.rainfall??null,next:amount(desired.get(r.id)),day:k})):[];
+            changes.push(...plan);
+            const info={day:k,validSamples:s.length,first:s.length?clock(s[0].t):null,last:s.length?clock(s.at(-1).t):null,dbRows:db.length,csv:target===null?null:amount(target),db:amount(before),difference:target===null?null:amount(before-target),eligible,planned:plan.length,reasons:[...new Set(reasons)]};
+            if(discrepant||k==='2026-08-25')console.log('RAIN_AUDIT_DAY '+JSON.stringify({...info,largestDb:db.filter(r=>valid(r.rainfall)&&Number(r.rainfall)>0).sort((a,b)=>b.rainfall-a.rainfall).slice(0,5).map(r=>({timestamp:r.timestamp,rainfall:r.rainfall,rain_rate:r.rain_rate??null}))}));
+            summary.push(info);
+            const m=allMonths[k.slice(0,7)]??={days:0,completeDays:0,csv:0,db:0,eligible:0,skippedDiscrepancies:0};
+            m.days++;if(bounds)m.completeDays++;if(target!==null)m.csv+=target;m.db+=before;if(eligible)m.eligible++;if(discrepant&&!eligible)m.skippedDiscrepancies++;
+          }
+          for(const [month,m] of Object.entries(allMonths))console.log('RAIN_AUDIT_MONTH '+JSON.stringify({month,...m,csv:amount(m.csv),db:amount(m.db)}));
+          if(new Set(changes.map(r=>r.id)).size!==changes.length)throw Error('duplicate plan ids');
+          const plan=Buffer.from(JSON.stringify({version:1,sourceRows:src.length,changes,summary}));
+          const salt=randomBytes(16),iv=randomBytes(12),key=scryptSync(process.env.COLLECTOR_PASSWORD,salt,32);
+          const enc=createCipheriv('aes-256-gcm',key,iv), encrypted=Buffer.concat([enc.update(plan),enc.final()]);
+          const tag=enc.getAuthTag(),dec=createDecipheriv('aes-256-gcm',key,iv);dec.setAuthTag(tag);
+          if(!Buffer.concat([dec.update(encrypted),dec.final()]).equals(plan))throw Error('backup verification failed');
+          fs.writeFileSync('/tmp/pwl-rain-audit.enc',Buffer.concat([salt,iv,tag,encrypted]));
+          console.log('RAIN_AUDIT_TOTAL '+JSON.stringify({sourceRows:src.length,siteRows:rows.length,days:summary.length,discrepantDays:summary.filter(x=>x.difference!==null&&Math.abs(x.difference)>.05).length,eligibleDays:summary.filter(x=>x.eligible).length,planned:changes.length,backupVerified:true,databaseWrites:0}));
+          JS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pwl-rain-audit-encrypted
+          path: /tmp/pwl-rain-audit.enc
+          retention-days: 30
+          if-no-files-found: error
