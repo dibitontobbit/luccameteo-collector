@@ -1,0 +1,106 @@
+name: Verify calibrated station against original CSV
+on:
+  workflow_run:
+    workflows: ["Fill gaps from August–December CSV only"]
+    types: [completed]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  verify:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.id == 50443485086
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50442612202
+          name: wind-originals-encrypted-2026-12-19
+          path: /tmp/wind-audit-backup
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50443485086
+          name: pwl-gap-plan
+          path: /tmp/gap-audit-plan
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Read-only comparison CSV vs database
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import fs from 'node:fs';
+          import {gunzipSync} from 'node:zlib';
+          import {scryptSync,createDecipheriv} from 'node:crypto';
+          import {createClient} from '@base44/sdk';
+          const ciphertext=fs.readFileSync('/tmp/wind-audit-backup/luccameteo-wind-backup.enc');
+          const salt=ciphertext.subarray(0,16),iv=ciphertext.subarray(16,28),tag=ciphertext.subarray(28,44);
+          const dec=createDecipheriv('aes-256-gcm',scryptSync(process.env.COLLECTOR_PASSWORD,salt,32),iv);dec.setAuthTag(tag);
+          const windPlan=JSON.parse(Buffer.concat([dec.update(ciphertext.subarray(44)),dec.final()]));
+          const gapPlan=JSON.parse(fs.readFileSync('/tmp/gap-audit-plan/gap-plan.json','utf8'));
+          const src=JSON.parse(gunzipSync(Buffer.from(fs.readFileSync('../imports/history/pwl-outdoor-aug-dec-2026.json.gz.b64','utf8').trim(),'base64')).toString());
+          if(src.length!==39850)throw Error('wrong source');
+          const app=createClient({appId:process.env.BASE44_APP_ID});await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=9||!(status===429||status>=500&&status<600))throw err;await sleep(status===429?65000:3000*(i+1));}}}
+          const rows=[],byId=new Map(),num=v=>v!==null&&v!==undefined&&v!==''&&Number.isFinite(+v),round=v=>Number.isFinite(v)?+v.toFixed(3):null;
+          for(let d=new Date('2026-04-01T00:00:00Z');d.getTime()<=Date.parse('2026-12-19T04:15:00Z');d.setUTCMonth(d.getUTCMonth()+1)){
+           const n=new Date(d);n.setUTCMonth(n.getUTCMonth()+1);
+           for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:d.toISOString(),$lt:new Date(Math.min(n.getTime(),Date.parse('2026-12-19T04:15:01Z'))).toISOString()}},"timestamp",500,skip));for(const r of page){if(byId.has(r.id))throw Error('unstable pagination');r.t=Date.parse(r.timestamp);byId.set(r.id,r);rows.push(r);}if(page.length<500)break;skip+=page.length;await sleep(250);}
+          }
+          rows.sort((a,b)=>a.t-b.t);
+          function nearest(t){let l=0,h=rows.length;while(l<h){const mid=(l+h)>>1;if(rows[mid].t<t)l=mid+1;else h=mid;}const a=rows[l-1],b=rows[l];const r=!a?b:!b?a:Math.abs(a.t-t)<=Math.abs(b.t-t)?a:b;return r&&Math.abs(r.t-t)<=150000?r:null;}
+          const equals=(a,b)=>['wind_speed','wind_gust'].every(k=>a[k]===b[k]||num(a[k])&&num(b[k])&&Math.abs(a[k]-b[k])<.0001);
+          const writes={planned:windPlan.rows.length,expected:0,unchanged:0,unexpected:0,missing:0};
+          for(const x of windPlan.rows){const r=byId.get(x.id);if(!r)writes.missing++;else if(equals(r,x.next))writes.expected++;else if(equals(r,x.old))writes.unchanged++;else writes.unexpected++;}
+          console.log('VERIFY_WRITES '+JSON.stringify(writes));
+          const gaps={planned:gapPlan.historic.length+gapPlan.recent.length,covered:0,stillMissing:0,exactCsv:0,alternateReading:0};
+          for(const x of [...gapPlan.historic,...gapPlan.recent]){const r=nearest(Date.parse(x.payload.timestamp));if(!r)gaps.stillMissing++;else{gaps.covered++;if(r.t===Date.parse(x.payload.timestamp)&&equals(r,x.payload)&&r.temperature===x.payload.temperature)gaps.exactCsv++;else gaps.alternateReading++;}}
+          console.log('VERIFY_GAPS '+JSON.stringify(gaps));
+          const fmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+          const daykey=t=>fmt.format(new Date(t));
+          const avg=a=>a.reduce((s,x)=>s+x,0)/a.length;
+          function stat(a){
+           if(!a.length)return {n:0};
+           const x=avg(a.map(v=>v[0])),y=avg(a.map(v=>v[1]));let xx=0,yy=0,xy=0,rawxx=0,rawxy=0;
+           for(const [p,w] of a){xx+=(p-x)**2;yy+=(w-y)**2;xy+=(p-x)*(w-y);rawxx+=p*p;rawxy+=p*w;}
+           return {n:a.length,r:round(xy/Math.sqrt(xx*yy)),ratio:round(y/x),slope:round(rawxy/rawxx),mae:round(avg(a.map(([p,w])=>Math.abs(p-w)))),bias:round(y-x),maxCsv:round(Math.max(...a.map(v=>v[0]))),maxSite:round(Math.max(...a.map(v=>v[1])))};
+          }
+          const groups={},daily={};
+          const add=(a,x,y)=>{if(num(x)&&num(y))a.push([+x,+y]);};
+          for(const r of rows){const k=daykey(r.t);const d=daily[k]??={csv:null,site:0};if(num(r.rainfall))d.site+=+r.rainfall;}
+          let total=0,valid=0,missing=0;
+          for(const [epoch,temp,humidity,pressure,speed,dir,gust,rate,rain,uv] of src){
+           const t=epoch*1000,k=daykey(t),month=k.slice(0,7);total++;
+           if(temp===null)continue;valid++;const d=daily[k]??={csv:null,site:0};if(num(rain))d.csv=d.csv===null?rain:Math.max(d.csv,rain);
+           const r=nearest(t);if(!r){missing++;continue;}
+           const g=groups[month]??={n:0,grid:0,nonGrid:0,speed:[],gust:[],speedApi:[],gustApi:[],temp:[],humidity:[],pressure:[],hours:{}};
+           g.n++;if(r.t%300000===0)g.grid++;else g.nonGrid++;
+           add(g.speed,speed,r.wind_speed);add(g.gust,gust,r.wind_gust);add(g.temp,temp,r.temperature);add(g.humidity,humidity,r.humidity);add(g.pressure,pressure,r.pressure);
+           if(r.t%300000!==0){
+             add(g.speedApi,speed,r.wind_speed);add(g.gustApi,gust,r.wind_gust);
+             const h=g.hours[Math.floor(t/3600000)]??={s:[],g:[]};add(h.s,speed,r.wind_speed);add(h.g,gust,r.wind_gust);
+           }
+          }
+          for(const [month,g] of Object.entries(groups)){
+           const hs=[],hg=[];
+           for(const h of Object.values(g.hours)){if(h.s.length>=6)hs.push([avg(h.s.map(v=>v[0])),avg(h.s.map(v=>v[1]))]);if(h.g.length>=6)hg.push([Math.max(...h.g.map(v=>v[0])),Math.max(...h.g.map(v=>v[1]))]);}
+           console.log('VERIFY_MONTH '+JSON.stringify({month,n:g.n,grid:g.grid,nonGrid:g.nonGrid,speed:stat(g.speed),gust:stat(g.gust),speedApi:stat(g.speedApi),gustApi:stat(g.gustApi),hourSpeedApi:stat(hs),hourGustApi:stat(hg),temperature:stat(g.temp),humidity:stat(g.humidity),pressureRaw:stat(g.pressure)}));
+          }
+          const rainDays=Object.entries(daily).filter(([k,v])=>k>='2026-08-01'&&k<'2026-12-19'&&v.csv!==null).map(([day,v])=>({day,csv:v.csv,site:round(v.site),diff:round(v.site-v.csv)}));
+          console.log('VERIFY_RAIN '+JSON.stringify({days:rainDays.length,mae:round(avg(rainDays.map(x=>Math.abs(x.diff)))),worst:rainDays.sort((a,b)=>Math.abs(b.diff)-Math.abs(a.diff)).slice(0,15)}));
+          console.log('VERIFY_SUMMARY '+JSON.stringify({total,valid,matched:valid-missing,validStillMissing:missing,windBackupVerified:true,wind:writes,gaps}));
+          if(writes.unchanged||writes.unexpected||writes.missing||gaps.stillMissing)process.exitCode=2;
+          
+          JS
