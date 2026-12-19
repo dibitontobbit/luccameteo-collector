@@ -6,6 +6,11 @@ const BASE44_APP_ID = process.env.BASE44_APP_ID;
 const COLLECTOR_EMAIL = process.env.COLLECTOR_EMAIL;
 const COLLECTOR_PASSWORD = process.env.COLLECTOR_PASSWORD;
 const PRESSURE_CORRECTION_HPA = 10;
+// ILUCCA95: user-verified PWL reference; WU wind is approximately half that scale.
+// Calibration, not a change to the Weather Company declared units (km/h).
+// Effective prospectively only; existing readings and older backfill stay unchanged.
+const WIND_CALIBRATION_FACTOR = 3600 / 1852;
+const WIND_CALIBRATION_FROM = Date.parse("2026-12-19T04:15:00Z");
 
 function fail(msg) {
   console.error("✗ " + msg);
@@ -87,6 +92,14 @@ function toFiniteNumber(value) {
 
   const num = Number(value);
   return Number.isFinite(num) ? num : null;
+}
+
+function calibratedWindMs(value, timestamp) {
+  const kmh = toFiniteNumber(value);
+  if (kmh == null) return null;
+  const factor = Date.parse(timestamp) >= WIND_CALIBRATION_FROM
+    ? WIND_CALIBRATION_FACTOR : 1;
+  return Math.round((kmh / 3.6) * factor * 100) / 100;
 }
 
 function windDir(deg) {
@@ -444,11 +457,8 @@ function mapReading(obs, rainfallIncrement = null, rainRatePeak = null) {
       return null;
     })(),
 
-    // Weather Company units=m restituisce il vento in km/h; normalizziamo in m/s.
-    wind_speed:
-      toFiniteNumber(metric.windspeedAvg) == null
-        ? null
-        : Math.round((toFiniteNumber(metric.windspeedAvg) / 3.6) * 100) / 100,
+    // Weather Company units=m: km/h -> m/s, then station-specific calibration.
+    wind_speed: calibratedWindMs(metric.windspeedAvg, obs.obsTimeUtc),
     wind_direction: windDir(obs.winddirAvg),
 
     // Pioggia: precipTotal è un cumulato/contatore. Salviamo solo l'incremento
@@ -462,11 +472,8 @@ function mapReading(obs, rainfallIncrement = null, rainRatePeak = null) {
         ? toFiniteNumber(rainRatePeak)
         : toFiniteNumber(metric.precipRate),
 
-    // Picco di raffica dell'intervallo, convertito da km/h a m/s
-    wind_gust:
-      toFiniteNumber(metric.windgustHigh) == null
-        ? null
-        : Math.round((toFiniteNumber(metric.windgustHigh) / 3.6) * 100) / 100,
+    // Picco di raffica con la stessa calibrazione prospettica del vento.
+    wind_gust: calibratedWindMs(metric.windgustHigh, obs.obsTimeUtc),
 
     // UV massimo dell'intervallo
     uv_index: obs.uvHigh ?? null,
