@@ -1,0 +1,177 @@
+name: One-time selective historic wind calibration
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/calibrate-historic-wind.yml"]
+concurrency:
+  group: luccameteo-historic-wind-calibration
+  cancel-in-progress: false
+jobs:
+  calibrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Build and verify encrypted backup
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+          WEATHER_API_KEY: ${{ secrets.WEATHER_API_KEY }}
+          STATION_ID: ${{ secrets.STATION_ID }}
+        run: |
+          node --input-type=module <<'JS'
+          import {createClient} from '@base44/sdk';
+          import fs from 'node:fs';
+          import {randomBytes,scryptSync,createCipheriv,createDecipheriv,createHash} from 'node:crypto';
+          if(process.env.GITHUB_RUN_ATTEMPT!=='1')throw Error('One-time mutation: reruns forbidden');
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading;
+          const cut=Date.parse('2026-12-19T04:15:00Z');
+          const normalizedSince=Date.parse('2026-09-25T18:50:00Z');
+          const factor=3600/1852;
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=5||!(status===429||status>=500&&status<600))throw err;console.log('RATE_WAIT '+status);await sleep(status===429?65000:3000*(i+1));}}}
+          const num=v=>v!==null&&v!==undefined&&v!==''&&Number.isFinite(Number(v));
+          const round=v=>Math.round(v*100)/100;
+          const fields=['wind_speed','wind_gust'];
+          const dayfmt=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+          const daykey=t=>dayfmt.format(new Date(t));
+          const near=(x,y)=>num(x)&&num(y)&&Math.abs(+x-+y)<=.016;
+          const equivalent=(r,src,div)=>fields.every((k,i)=>!num(r[k])||num(src[i])&&near(r[k],round(src[i]/div)));
+          const original=(r,src)=>Object.fromEntries(fields.map((k,i)=>[k,num(r[k])&&num(src[i])?round(src[i]/3.6*factor):r[k]??null]));
+          const multiply=r=>Object.fromEntries(fields.map(k=>[k,num(r[k])?round(+r[k]*factor):r[k]??null]));
+          const plan=[], counts={};
+          const hist=new Map();
+          async function history(day){
+           if(hist.has(day))return hist.get(day);
+           const url=new URL('https://api.weather.com/v2/pws/history/all');
+           url.search=new URLSearchParams({stationId:process.env.STATION_ID||'ILUCCA95',format:'json',units:'m',date:day.replaceAll('-',''),numericPrecision:'decimal',apiKey:process.env.WEATHER_API_KEY});
+           let res;
+           try{res=await fetch(url,{signal:AbortSignal.timeout(20000)});}catch{hist.set(day,null);return null;}
+           if(!res.ok||res.status===204){console.log('WU_DAY_STATUS '+day+' '+res.status);hist.set(day,null);return null;}
+           let body;try{body=await res.json()}catch{hist.set(day,null);return null;}
+           const m=new Map((body.observations??[]).map(o=>[Date.parse(o.obsTimeUtc)||Number(o.epoch)*1000,[o.metric?.windspeedAvg,o.metric?.windgustHigh]]));
+           hist.set(day,m);return m;
+          }
+          for(let date=new Date('2026-04-01T00:00:00Z');date.getTime()<cut;date.setUTCMonth(date.getUTCMonth()+1)){
+           const end=new Date(date);end.setUTCMonth(end.getUTCMonth()+1);
+           const month=date.toISOString().slice(0,7);
+           const stat=counts[month]={scanned:0,zero:0,protected:0,ambiguous:0,apiVerified:0,liveFallback:0,already:0,invalid:0};
+           let rows=[],ids=new Set();
+           for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:date.toISOString(),$lt:new Date(Math.min(end.getTime(),cut)).toISOString()}},"timestamp",500,skip));
+           for(const r of page){if(!r.id||ids.has(r.id))throw Error('unstable pagination '+month);ids.add(r.id);rows.push(r);}
+           if(page.length<500)break;skip+=page.length;if(skip>40000)throw Error('pagination exceeded');}
+           for(const r of rows){
+           stat.scanned++;const t=Date.parse(r.timestamp),c=Date.parse(r.created_date);
+           if(!Number.isFinite(t)||t>=cut||fields.some(k=>num(r[k])&&(+r[k]<0||+r[k]>250))){stat.invalid++;continue;}
+           if(!fields.some(k=>num(r[k])&&+r[k]>0)){stat.zero++;continue;}
+           const boundary=t%300000===0,live=Number.isFinite(c)&&c>=t-60000&&c-t<=36*3600000;
+           const creationDay=Number.isFinite(c)?new Date(c).toISOString().slice(0,10):'';
+           // All historical CSV/manual imports use a 5-minute boundary. 18 Dec PWL
+           // import and September's batch imports can share a day with live records.
+           if(boundary&&(!live||creationDay==='2026-09-25'||creationDay==='2026-12-18'||creationDay==='2026-12-19')){stat.protected++;continue;}
+           const raw=(await history(daykey(t)))?.get(t);
+           let next,reason;
+           if(raw&&raw.some(num)){
+            // Historical aggregates may previously have been stored either in km/h
+            // or normalized m/s. Rebuild directly from WU, not from an assumed scale.
+            if(equivalent(r,raw,3.6)||equivalent(r,raw,1)){
+              next=original(r,raw);reason='apiExact';stat.apiVerified++;
+            }else if(fields.every((k,i)=>!num(r[k])||num(raw[i])&&near(r[k],round(raw[i]/3.6*factor)))){
+              stat.already++;continue;
+            }
+           }
+           // The collector also saves current API fallback observations. Those are
+           // timestamped off the five-minute grid, created within its 24h window and
+           // after the documented km/h->m/s migration. No CSV script uses such stamps.
+           // Never infer fallback from an old batch import or on a grid boundary.
+           if(!next&&!boundary&&live&&t>=normalizedSince){
+             next=multiply(r);reason='collectorLive';stat.liveFallback++;
+           }
+           if(!next){stat.ambiguous++;continue;}
+           const old=Object.fromEntries(fields.map(k=>[k,r[k]??null]));
+           if(fields.every(k=>old[k]===next[k])){stat.already++;continue;}
+           if(fields.some(k=>num(next[k])&&(+next[k]<0||+next[k]>200))){stat.invalid++;continue;}
+           plan.push({id:r.id,timestamp:r.timestamp,old,next,reason,created_date:r.created_date});
+           }
+           console.log('PLAN_MONTH '+JSON.stringify({month,...stat})); 
+          }
+          if(!plan.length)throw Error('No safe update candidates; nothing changed');
+          if(new Set(plan.map(r=>r.id)).size!==plan.length)throw Error('duplicate plan IDs');
+          const plain=Buffer.from(JSON.stringify({version:1,cutoff:new Date(cut).toISOString(),factor,counts,rows:plan}));
+          const salt=randomBytes(16),iv=randomBytes(12);
+          const key=scryptSync(process.env.COLLECTOR_PASSWORD,salt,32);
+          const cipher=createCipheriv('aes-256-gcm',key,iv);
+          const encrypted=Buffer.concat([cipher.update(plain),cipher.final()]);
+          const tag=cipher.getAuthTag();
+          const dec=createDecipheriv('aes-256-gcm',key,iv);dec.setAuthTag(tag);
+          if(!Buffer.concat([dec.update(encrypted),dec.final()]).equals(plain))throw Error('backup verification failed');
+          fs.writeFileSync('/tmp/luccameteo-wind-backup.enc',Buffer.concat([salt,iv,tag,encrypted]));
+          fs.writeFileSync('/tmp/luccameteo-wind-plan.json',plain,{mode:0o600});
+          console.log('PLAN_TOTAL '+JSON.stringify({candidates:plan.length,daysQueried:hist.size,backupSHA256:createHash('sha256').update(plain).digest('hex')}));
+          
+          JS
+      - name: Upload encrypted pre-change backup
+        uses: actions/upload-artifact@v4
+        with:
+          name: wind-originals-encrypted-2026-12-19
+          path: /tmp/luccameteo-wind-backup.enc
+          if-no-files-found: error
+          retention-days: 90
+      - name: Apply only verified historic wind corrections
+        working-directory: collector
+        env:
+          BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+          COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+          COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+        run: |
+          node --input-type=module <<'JS'
+          import {createClient} from '@base44/sdk';
+          import fs from 'node:fs';
+          if(process.env.GITHUB_RUN_ATTEMPT!=='1')throw Error('One-time mutation: reruns forbidden');
+          const p=JSON.parse(fs.readFileSync('/tmp/luccameteo-wind-plan.json','utf8'));
+          const app=createClient({appId:process.env.BASE44_APP_ID});
+          await app.auth.loginViaEmailPassword(process.env.COLLECTOR_EMAIL,process.env.COLLECTOR_PASSWORD);
+          const e=app.entities.WeatherReading,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          const fields=['wind_speed','wind_gust'];
+          const same=(a,b)=>fields.every(k=>(a[k]??null)===(b[k]??null));
+          const stats={updated:0,already:0,conflict:0,failed:0};
+          async function retry(fn){for(let i=0;;i++){try{return await fn()}catch(err){const status=Number(err.status??err.response?.status??String(err.message).match(/\b(429|5\d\d)\b/)?.[1]);if(i>=6||!(status===429||status>=500&&status<600))throw err;console.log('APPLY_RATE_WAIT '+status);await sleep(status===429?65000:3000*(i+1));}}}
+          // Read the actual current records by day just before writing. Compare
+          // with the encrypted pre-change snapshot; never overwrite a changed value.
+          const groups=new Map();
+          for(const r of p.rows){const key=new Date(r.timestamp).toISOString().slice(0,10);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(r);}
+          for(const [day,targets] of groups){
+           const start=Date.parse(day+'T00:00:00Z'),byId=new Map();
+           for(let skip=0;;){const page=await retry(()=>e.filter({timestamp:{$gte:new Date(start).toISOString(),$lt:new Date(start+86400000).toISOString()}},"timestamp",500,skip));for(const r of page){if(byId.has(r.id))throw Error('unstable day pagination');byId.set(r.id,r);}if(page.length<500)break;skip+=page.length;}
+           for(const target of targets){
+             const current=byId.get(target.id);
+             if(!current||Date.parse(current.timestamp)!==Date.parse(target.timestamp)){stats.conflict++;continue;}
+             if(same(current,target.next)){stats.already++;continue;}
+             if(!same(current,target.old)){stats.conflict++;continue;}
+             try{
+              const returned=await retry(()=>e.update(target.id,target.next));
+              if(returned&&fields.every(k=>Object.hasOwn(returned,k))&&!same(returned,target.next))throw Error('update response mismatch');
+              stats.updated++;
+             }catch(err){stats.failed++;console.log('UPDATE_FAILED '+day+' '+(err.status??err.name));}
+             // Stay under application limits, leaving capacity for live collection.
+             await sleep(1100);
+           }
+           console.log('APPLY_DAY '+JSON.stringify({day,...stats}));
+          }
+          console.log('APPLY_TOTAL '+JSON.stringify({...stats,planned:p.rows.length}));
+          if(stats.failed||stats.conflict)process.exitCode=2;
+          
+          JS
+      - name: Remove unencrypted plan
+        if: always()
+        run: rm -f /tmp/luccameteo-wind-plan.json
