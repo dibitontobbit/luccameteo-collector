@@ -543,18 +543,59 @@ function auditObservationGaps(observations) {
   }
 }
 
-async function timestampExists(entity, timestamp) {
-  const recent = await withRetry(
-    () => entity.list("-timestamp", 500),
-    `Verifica dedupe ${timestamp}`,
-    {
-      attempts: 3,
-      delays: [2000, 5000],
-      shouldRetry: isBase44Transient,
-    }
-  );
+function canonicalTimestamp(value) {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
+}
 
-  return (recent ?? []).some((row) => row.timestamp === timestamp);
+function localDayStart(day) {
+  const midnight = Date.parse(day + "T00:00:00Z");
+  for (const offset of [1, 2]) {
+    const candidate = midnight - offset * 3600000;
+    if (italyDayKey(new Date(candidate)) === day &&
+        italyDayKey(new Date(candidate - 1)) !== day) return candidate;
+  }
+  throw new Error("Cannot determine Europe/Rome day boundary: " + day);
+}
+
+async function readObservationWindow(entity, observations) {
+  const times = observations.map(o => Date.parse(o.obsTimeUtc)).filter(Number.isFinite);
+  if (!times.length) throw new Error("No valid observation timestamps");
+  const min = Math.min(...times), max = Math.max(...times);
+  const start = new Date(Math.min(min, localDayStart(italyDayKey(new Date(max))))).toISOString();
+  const end = new Date(Math.max(max, Date.now()) + 60000).toISOString();
+  const rows = [], ids = new Set(), limit = 500;
+  for (let skip = 0;;) {
+    const page = await withRetry(
+      () => entity.filter({timestamp: {$gte: start, $lte: end}}, "timestamp", limit, skip),
+      "Lettura Base44 dedupe paginata skip=" + skip,
+      {attempts: 3, delays: [3000, 8000], shouldRetry: isBase44Transient}
+    );
+    for (const row of page ?? []) {
+      const id = row.id ?? row._id;
+      if (!id || ids.has(id)) throw new Error("Unstable dedupe pagination");
+      ids.add(id);
+      const timestamp = canonicalTimestamp(row.timestamp);
+      if (timestamp) rows.push({...row, timestamp});
+    }
+    if ((page ?? []).length < limit) break;
+    skip += page.length;
+    if (skip > 20000) throw new Error("Dedupe page safety limit");
+  }
+  console.log("• DEDUPE window: " + start + " — " + end + ", " + rows.length + " rows");
+  return rows;
+}
+
+async function timestampExists(entity, timestamp) {
+  const ms = Date.parse(timestamp);
+  if (!Number.isFinite(ms)) throw new Error("Invalid timestamp");
+  const key = canonicalTimestamp(timestamp);
+  const rows = await withRetry(
+    () => entity.filter({timestamp: {$gte: new Date(ms - 1).toISOString(), $lte: new Date(ms + 1).toISOString()}}, "timestamp", 50),
+    "Verifica dedupe " + timestamp,
+    {attempts: 3, delays: [2000, 5000], shouldRetry: isBase44Transient}
+  );
+  return (rows ?? []).some(row => canonicalTimestamp(row.timestamp) === key);
 }
 
 async function createWithConfirmation(entity, reading) {
@@ -583,9 +624,7 @@ async function createWithConfirmation(entity, reading) {
           return { created: false, confirmedExisting: true };
         }
       } catch (verifyError) {
-        console.warn(
-          `⚠ Impossibile verificare ${reading.timestamp} dopo errore di scrittura: ${verifyError.message}`
-        );
+        throw new Error(`Scrittura ambigua: impossibile verificare ${reading.timestamp}; nessun retry per evitare duplicati: ${verifyError.message}`);
       }
 
       if (attempt >= 3) throw error;
@@ -710,22 +749,15 @@ async function main() {
     return fail(`Errore API Weather / watchdog: ${e.message}`);
   }
 
-  let existing = [];
+  // Normalizza formati equivalenti (Z e .000Z) prima di dedupe e pioggia.
+  observations = [...new Map(observations.map(o => {
+    const timestamp = canonicalTimestamp(o.obsTimeUtc);
+    return [timestamp, {...o, obsTimeUtc: timestamp}];
+  }).filter(([timestamp]) => timestamp)).values()];
 
+  let existing = [];
   try {
-    existing = await withRetry(
-      () =>
-        base44.entities.WeatherReading.list(
-          "-timestamp",
-          500
-        ),
-      "Lettura Base44 per dedupe",
-      {
-        attempts: 3,
-        delays: [3000, 8000],
-        shouldRetry: isBase44Transient,
-      }
-    );
+    existing = await readObservationWindow(base44.entities.WeatherReading, observations);
   } catch (e) {
     return fail(`Errore lettura Base44 (dedupe): ${e.message}`);
   }
@@ -765,6 +797,14 @@ async function main() {
     existingByTimestamp.get(row.timestamp).push(row);
   }
 
+  // Una sola riga per timestamp riceve pioggia, anche se il DB contiene copie storiche.
+  const rainfallPrimary = new Map([...existingByTimestamp].map(([timestamp, rows]) => {
+    const primary = [...rows].sort((a,b) =>
+      (toFiniteNumber(b.rainfall) ?? 0) - (toFiniteNumber(a.rainfall) ?? 0) ||
+      String(a.id ?? a._id).localeCompare(String(b.id ?? b._id))
+    )[0];
+    return [timestamp, primary.id ?? primary._id];
+  }));
   let rainRatePeaksUpdated = 0;
   let rainfallIncrementsUpdated = 0;
 
@@ -779,7 +819,8 @@ async function main() {
       const rowId = row.id ?? row._id ?? null;
       if (!rowId) continue;
 
-      const desiredRain = toFiniteNumber(rainfallIncrements.get(row.timestamp)) ?? 0;
+      const desiredRain = rainfallPrimary.get(row.timestamp) === rowId
+        ? (toFiniteNumber(rainfallIncrements.get(row.timestamp)) ?? 0) : 0;
       const currentRain = toFiniteNumber(row.rainfall) ?? 0;
 
       if (Math.abs(currentRain - desiredRain) <= 0.001) continue;

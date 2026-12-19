@@ -1,0 +1,43 @@
+name: Repair December 18 duplicate weather readings
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/repair-18-dec-duplicates.yml"]
+  workflow_dispatch:
+concurrency:
+  group: luccameteo-weather-collector
+  cancel-in-progress: false
+jobs:
+  repair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE44_APP_ID: ${{ secrets.BASE44_APP_ID }}
+      COLLECTOR_EMAIL: ${{ secrets.COLLECTOR_EMAIL }}
+      COLLECTOR_PASSWORD: ${{ secrets.COLLECTOR_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        working-directory: collector
+        run: npm install --no-audit --no-fund
+      - name: Validate scripts
+        working-directory: collector
+        run: |
+          node --check collect.js
+          node --check repair-18-dec-duplicates.js
+      - name: Backup and validate removal plan
+        working-directory: collector
+        run: node repair-18-dec-duplicates.js backup
+      - name: Secure recovery snapshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: weather-18-dec-backup
+          path: weather-18-dec-backup.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Remove only verified duplicate IDs and verify
+        working-directory: collector
+        run: node repair-18-dec-duplicates.js apply
